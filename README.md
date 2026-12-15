@@ -1,35 +1,60 @@
-# 世界杯追踪数据的 Spark 流批一体分析
+<div align="center">
 
-《Spark 编程基础》课程实验。我们用 [SoccerNet-GAR](https://huggingface.co/datasets/OpenSportsLab/SoccerNet-GAR) 的 `tracking-full` 追踪数据，串起 64 场比赛、32 支球队和决赛第二球中的一脚传球。
+# Spark World Cup 2022
 
-**[课程材料说明](docs/course.md)** · [数据来源、授权与下载](docs/dataset.md) · [批处理与历史回放](docs/v2-run.md) · [接球人预测](docs/v2-pass-choice.md)
+**用 Spark 从 87,939 个追踪片段还原比赛走势，并预测下一脚传球的接球人。**
 
-## 三个实验问题
+2022 卡塔尔世界杯 · 64 场比赛 · 32 支球队
 
-| 问题 | Spark 实现 | 结果 |
-| --- | --- | --- |
-| 球和球员的轨迹怎样存，计算起来更快？ | 将一个事件片段放在一行，按批提取状态，跨片段时再按比赛与半场拼接 | 相同的 1,024 个片段，逐帧表和紧凑表的三轮中位耗时分别为 15.65 秒和 9.09 秒 |
-| 片段重复、迟到或中途重启，比赛走势还一致吗？ | Structured Streaming 按比赛时钟回放文件，维护半场状态，和 Spark SQL 的批处理结果逐键核对 | 64 场共 6,912 个固定区间，最终计数一致。768 个球队阶段中，736 个可同时计算推进速度和压迫强度 |
-| 给定出球人和出球时刻，能提前判断球传给谁吗？ | 取出球前第 15 至第 6 帧的观测，用 MLlib 训练逻辑回归和单隐层神经网络 | 10 场测试赛中有 6,288 脚传球的接球人明确。神经网络首选命中 3,343 脚，前二命中 4,667 脚 |
+[实验结果](#实验结果) · [快速开始](#快速开始) · [数据申请](docs/dataset.md) · [课程材料](docs/course.md)
 
-追踪片段围绕事件采集，覆盖并不连续。球队按全届常规时间汇总，阶段按每 15 分钟计算。决赛单列演示，不参与训练、校准或测试。模拟回放没有测量现场转播的端到端延迟。
+</div>
 
-## 从哪里开始
+同一个追踪片段可以用来比较球队整场的推进与压迫，也可以缩小到出球前几帧，观察队友的位置和跑动。这个课程项目把两种尺度接在同一条 Spark 流程上，从片段存储、批处理和流式回放，一直做到 MLlib 接球人排序。
 
-- **材料与复现范围**　[课程材料说明](docs/course.md)列出了报告、汇报和复算所需的文件。
-- **复算比赛走势**　[scripts/v2_static.py](scripts/v2_static.py) 调用 [湖仓](src/v2_lakehouse/)、[计算引擎](src/v2_engine/)和[制图程序](src/v2_dashboard/)。按[运行说明](docs/v2-run.md)设置授权数据、工作目录和 Spark 资源。
-- **复算接球人排名**　[特征清单](scripts/v2_pass_direct_design.py)与[训练程序](scripts/v2_pass_direct_fit.py)对应报告第 9 章。[分组与指标说明](docs/v2-pass-choice.md)列出从筛选到评分的命令。
+## 实验结果
 
-在仓库根目录可先做本地检查。推荐 Python 3.12 和 JDK 17。
+| 实验 | 观察 |
+| --- | --- |
+| **紧凑表与逐帧表** | 在相同的 1,024 个片段上，紧凑表的三轮中位耗时为 **9.09 秒**，逐帧表为 **15.65 秒**。 |
+| **历史文件流回放** | 模拟重复投递、迟到和检查点续跑，64 场比赛的 **6,912 个固定区间**最终计数与批处理一致。 |
+| **出球前接球人排序** | 在 10 场留出比赛的 6,288 脚可判定传球上，神经网络首选命中 **53.16%**，前二命中 **74.22%**。 |
 
-```sh
+战术分析使用推进速度与压迫强度，768 个球队阶段中有 736 个具备两项有效观测。接球人排序以已知出球人和出球时刻为前提，决赛单独用于演示。追踪数据是围绕事件截取的片段，流式结果来自历史回放。
+
+## 流程与代码
+
+```mermaid
+flowchart LR
+    A["SoccerNet-GAR<br/>tracking-full"] --> B["Spark 紧凑表<br/>每个片段一行"]
+    B --> C["Spark SQL<br/>推进与压迫统计"]
+    B --> D["Structured Streaming<br/>比赛时间回放"]
+    B --> E["MLlib<br/>出球前特征与接球人排序"]
+    C <-->|按区间核对| D
+```
+
+| 从这里读 | 内容 |
+| --- | --- |
+| [批处理与历史回放](docs/v2-run.md) | 湖仓、战术指标、事件时间、水位线和检查点 |
+| [接球人预测](docs/v2-pass-choice.md) | 样本筛选、按比赛划分、特征、模型和指标 |
+| [Colab 探查笔记本](notebooks/colab_v2_step0_probe.ipynb) | 按发布方授权下载验证集并检查数据格式 |
+
+## 快速开始
+
+推荐 Python 3.12 和 JDK 17。以下测试使用仓库自带的样例，无需下载世界杯追踪数据。
+
+```bash
+git clone https://github.com/cyclotr0nzxj/spark-worldcup2022-course.git
+cd spark-worldcup2022-course
+python3 -m venv .venv
+source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 python3 -m pytest -q
 python3 scripts/v2_static.py --help
 ```
 
-## 数据与版本
+完整复算使用 SoccerNet-GAR 的 **`tracking-full`**，共 14 个文件，约 7.11 GB。请用本人 Hugging Face 账号向发布方申请访问，获批后按说明下载和校验。[数据来源、授权与下载](docs/dataset.md)
 
-本仓库提供课程项目的计算代码、测试和复算文档。追踪数据由 SoccerNet 审核授权，并通过 Hugging Face 下载。
+## 数据来源
 
-公开代码以课程验收时的版本为准。本地生成的文件请保存到 `work/`。
+SoccerNet-GAR 由 OpenSportsLab 发布。相关论文为 Karki 等的 *Pixels or Positions? Benchmarking Modalities in Group Activity Recognition*（2025）。轨迹和比赛素材按各自发布方的条款使用。[数据集](https://huggingface.co/datasets/OpenSportsLab/SoccerNet-GAR) · [论文](https://arxiv.org/abs/2511.12606)
