@@ -8,6 +8,8 @@
 
 [实验结果](#实验结果) · [快速开始](#快速开始) · [数据申请](docs/dataset.md) · [课程材料](docs/course.md)
 
+**[实验报告 PDF](https://github.com/cyclotr0nzxj/spark-worldcup2022-course/releases/download/course-materials-v2/worldcup-spark-report.pdf)　·　[汇报 PPTX](https://github.com/cyclotr0nzxj/spark-worldcup2022-course/releases/download/course-materials-v2/worldcup-spark-slides.pptx)**
+
 </div>
 
 同一个追踪片段可以用来比较球队整场的推进与压迫，也可以缩小到出球前几帧，观察队友的位置和跑动。这个课程项目把两种尺度接在同一条 Spark 流程上，从片段存储、批处理和流式回放，一直做到 MLlib 接球人排序。
