@@ -1,0 +1,9 @@
+# Core compute and offline checks. Tested with Python 3.12 and a local JDK 17.
+pyspark==4.1.2
+pandas==2.3.3
+numpy==1.26.4
+pyarrow==21.0.0
+Pillow==12.1.0
+pytest>=8,<10
+# Optional authorized download from the dataset publisher
+huggingface_hub>=0.23

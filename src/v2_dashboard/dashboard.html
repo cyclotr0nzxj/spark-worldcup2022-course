@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+[hidden]{display:none!important}*{box-sizing:border-box}body{margin:0;background:#f3f4ed;color:#162722;font:16px system-ui,sans-serif}main{max-width:1140px;margin:auto;padding:52px 24px}h1{font-size:clamp(32px,5vw,64px);margin:0 0 14px;letter-spacing:-.035em}h2{font-size:24px;margin:0 0 12px}article{padding:24px;margin-top:24px;background:#fff;border:1px solid #d5ddd2;border-radius:12px}p{line-height:1.55}header p,.muted{color:#51615a;margin:0}.controls{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0;align-items:center}select,button,input{accent-color:#13654c;font:inherit}select,button{padding:7px 12px;border:1px solid #a4b5ab;border-radius:5px;background:#fff;color:inherit}canvas{width:100%;height:auto;display:block;border-radius:5px}table{border-collapse:collapse;width:100%;text-align:right;font-variant-numeric:tabular-nums}th:first-child,td:first-child{text-align:left}td,th{padding:9px;border-bottom:1px solid #dfe6dd}summary{cursor:pointer;font-size:21px;font-weight:600}.scroll{overflow:auto}#frame{margin-left:auto}#time{width:min(300px,62%)}.legend{color:#51615a;font-size:14px}#coverage{margin-top:9px}button:focus-visible, select:focus-visible,input:focus-visible {outline:2px solid #0274b5;outline-offset:3px}
+</style>
+<main>
+<header><h1>__TITLE__</h1><p>__NOTES__</p></header>
+<article id="replays">
+  <h2>30fps 片段复盘</h2><p id="empty" hidden>本次运行没有符合筛选条件的片段。</p>
+  <div id="viewer">
+    <div class="controls"><label>片段 <select id="clip"></select></label><button id="play">播放</button><label>帧 <input type="range" id="time" min="0" max="143" value="0"></label><output id="frame"></output></div>
+    <p id="shapeEvidence" class="muted"></p>
+    <div class="controls" id="shapeControls" hidden>
+      <label><input type="checkbox" id="showShape" checked> 双方阵线</label>
+      <label><input type="checkbox" id="showHull" checked> 可见外场球员边界</label>
+      <label><input type="checkbox" id="showEstimated" checked> 估计位置</label>
+      <button type="button" id="jumpStart">回到起点</button>
+      <button type="button" id="jumpEvidence">跳到判别帧</button>
+    </div>
+    <canvas id="pitch" width="1000" height="640" aria-label="跟踪数据的二维球场回放"></canvas>
+    <section id="reviewControls" hidden>
+      <p id="caseEvidence" class="muted"></p>
+      <div class="controls">
+      <label>复核人 <input id="reviewer" type="text" autocomplete="off"></label>
+      <label>当前片段 <select id="verdict"><option value="">待复核</option><option value="pass">通过</option><option value="reject">误判</option><option value="uncertain">证据不足</option></select></label>
+      <label>备注 <input id="reviewNote" type="text" placeholder="例如没有超越队友"></label>
+      </div>
+      <div class="controls">
+        <button type="button" id="exportReview" disabled>导出复核 JSON</button><output id="reviewProgress"></output>
+      </div>
+      <textarea id="reviewOutput" aria-label="复核 JSON，可复制" readonly rows="7" hidden style="width:100%"></textarea>
+    </section>
+    <p class="legend">蓝方向右进攻，橙方防守。黄点为球，浅蓝为跑动者，白圈为起跑时的持球人。虚线跟随起点识别的同组球员。</p>
+  </div>
+</article>
+</main>
+<script type="application/json" id="dataset">__DATA__</script>
+<script>
+const d = JSON.parse(document.getElementById("dataset").textContent);
+const $ = id => document.getElementById(id);
+const v = (x,n=2) => x == null ? "—" : Number(x).toFixed(n);
+const colors = ["#2372d9","#e48734"];
+const roleNames = {back:"后卫线",middle:"中场线",midfield:"中场线",front:"前锋线",
+  deep_midfield:"后腰线",advanced_midfield:"前腰线"};
+const relationNames={inside:"阵型内",outside:"阵型外",edge:"阵型边缘",unknown:"无法判断"};
+function shapeText(info) {
+  if (!info.formation) return "";
+  const f=info.formation;
+  const reasons={insufficient_history:"起点前追踪不足",insufficient_outfield:"追踪人数不足",insufficient_visibility:"可见人数不足",
+    unstable_or_unseparated:"阵线重叠或变动",ambiguous:"分线结果接近",compressed:"压缩成团，线内分工不明"};
+  const describe=side=>{
+    const shape=f[side];
+    if (!shape.lines.length) return reasons[shape.status] || "证据不足";
+    return shape.lines.map(x=>x.members.length).join("–") + "（直接可见 "+shape.visible_outfield+"/"+shape.tracked_outfield+"）";
+  };
+  const a=f.ball_at_release,b=f.ball_at_next_touch;
+  const moved=side=>relationNames[a[side]]+(b?" → "+relationNames[b[side]]:"");
+  return (info.run?"起跑时":"出球时")+"攻方 "+describe("attacking")+" · 守方 "+describe("defending")+" · 球相对攻方 "+moved("attacking")+
+    " · 相对守方 "+moved("defending");
+}
+
+const reviewKey = row => row.label+"|"+row.id;
+const storageKey = "worldcup-gate1:"+d.review.source_fingerprint+":"+d.review.half_window+":"+d.clips.map(reviewKey).join(",");
+const draft = {reviewer:"", cases:{}};
+if (storageKey) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (saved && saved.cases) Object.assign(draft, saved);
+  } catch (error) { /* Export is available when local storage is blocked. */ }
+}
+const currentCase = () => d.clips[Number($("clip").value)];
+const reviewOf = row => draft.cases[reviewKey(row)] || {};
+function storeReview() {
+  try { localStorage.setItem(storageKey, JSON.stringify(draft)); }
+  catch (error) { /* Keep the draft in this tab if storage is unavailable. */ }
+}
+function verdictCount(kind) {
+  return d.clips.filter(row => row.label===kind && reviewOf(row).verdict==="pass").length;
+}
+function evidenceText(row) {
+  if (row.run) {
+    const start=row.players[row.begin][row.runner], finish=row.players[row.finish][row.runner];
+    const delta=finish[0]-start[0], seconds=(row.relative_ms[row.finish]-row.relative_ms[row.begin])/1000;
+    const run=row.run;
+    const parts=[d.labels[row.label],row.jerseys[row.runner]+" 号",v(seconds)+" 秒",(delta>=0?"向前 ":"回撤 ")+v(Math.abs(delta),1)+" 米"];
+    if(run.carrier_index!=null)parts.push("越过 "+row.jerseys[run.carrier_index]+" 号，终点在其"+
+      (run.lateral_margin_m>0?"外侧 ":"内侧 ")+v(Math.abs(run.lateral_margin_m),1)+" 米");
+    if(run.back_line_margin_m)parts.push("相对后卫线 "+run.back_line_margin_m.map(n=>v(n,1)).join(" → ")+" 米");
+    if(run.lane_clearance_m){
+      const [before,after,stationary]=run.lane_clearance_m;
+      parts.push("传球通道净距 "+v(before,1)+" → "+v(after,1)+" 米，留在原地为 "+v(stationary,1)+" 米");
+    }
+    if(run.block_relation)parts.push("相对守方 "+run.block_relation.map(s=>relationNames[s]).join(" → "));
+    return parts.join(" · ");
+  }
+  const crossing = row.crossings[0];
+  if (!crossing) return d.labels[row.label];
+  const team={own:"进攻方",opponent:"防守方",unknown:"归属不明"}[row.next_touch_team];
+  return d.labels[row.label]+" · 越过"+(roleNames[crossing.role]||"防守线")+"时球高 "+v(crossing.z)+" 米 · 越过可见球员 "+
+    (crossing.group_bypassed ?? "—")+" 人 · 下一触球 "+(team||"归属不明");
+}
+function renderReview() {
+  const row = currentCase();
+  if (!d.review || !row) return;
+  const completed = d.clips.filter(item=>reviewOf(item).verdict).length;
+  const readyCount=groups=>groups.filter(kind=>verdictCount(kind)>=3).length+"/"+groups.length;
+  const review = reviewOf(row);
+  $("caseEvidence").textContent=evidenceText(row);
+  $("verdict").value=review.verdict || "";
+  $("reviewNote").value=review.note || "";
+  $("reviewProgress").textContent="已复核 "+completed+"/"+d.clips.length+
+    " · 每类需通过 3 例 · 达标类别 "+readyCount(d.review.required);
+  $("exportReview").disabled=!d.clips.some(item=>reviewOf(item).verdict || reviewOf(item).note);
+}
+if(d.review){
+  $("reviewControls").hidden=false;
+  $("reviewer").value=draft.reviewer;
+  $("reviewer").addEventListener("input",()=>{
+    draft.reviewer=$("reviewer").value.trim();
+    storeReview();
+  });
+  function updateCase() {
+    const key=reviewKey(currentCase());
+    const verdict=$("verdict").value, note=$("reviewNote").value.trim();
+    if(verdict || note) draft.cases[key]={verdict,note};
+    else delete draft.cases[key];
+    storeReview();
+    $("reviewOutput").hidden=true;
+    renderReview();
+  }
+  $("verdict").addEventListener("change",updateCase);
+  $("reviewNote").addEventListener("change",updateCase);
+  $("exportReview").addEventListener("click",()=>{
+    const passed=Object.fromEntries(d.review.required.map(kind=>[kind,d.clips.filter(
+      row=>row.label===kind&&reviewOf(row).verdict==="pass").map(row=>row.id)]));
+    const cases=d.clips.filter(row=>reviewOf(row).verdict || reviewOf(row).note).map(row=>({
+      sample_id:row.id, classification:row.label, ...reviewOf(row)
+    }));
+    const ready = Boolean(draft.reviewer) && d.review.required.every(kind => verdictCount(kind) >= 3);
+    const result={source_fingerprint:d.review.source_fingerprint,half_window:d.review.half_window,
+      reviewer:draft.reviewer,passed,cases,gate_ready:ready,mandatory_ready:ready};
+    const encoded=JSON.stringify(result,null,2);
+    $("reviewOutput").value=encoded;
+    $("reviewOutput").hidden=false;
+    const link=document.createElement("a");
+    const url=URL.createObjectURL(new Blob([encoded],{type:"application/json"}));
+    link.href=url;link.download="gate1-review.json";link.click();setTimeout(()=>URL.revokeObjectURL(url),500);
+  });
+}
+const option = (menu,value,name) => menu.add(new Option(name,value));
+let timer=null;
+function drawPitch() {
+  const info=d.clips[Number($("clip").value)], t=Number($("time").value);
+  const c = $("pitch").getContext("2d");
+  const x = pos => 500 + pos * 8.9, y = pos => 320 - pos * 8.9;
+  c.fillStyle="#204b3b";c.fillRect(0,0,1000,640);
+  c.strokeStyle="#a6c0ae";c.lineWidth=1.5;c.strokeRect(x(-52.5),y(34),105*8.9,68*8.9);
+  c.beginPath();c.moveTo(x(0),y(-34));c.lineTo(x(0),y(34));c.stroke();
+  c.beginPath();c.arc(x(0),y(0),9.15*8.9,0,2*Math.PI);c.stroke();
+  [-1,1].forEach(s=>c.strokeRect(x(Math.min(52.5*s,36*s)),y(20.16),16.5*8.9,40.32*8.9));
+  const dot=(p,r,color)=>{
+    if(p[0]==null||p[1]==null)return;
+    c.beginPath();c.fillStyle=color;c.arc(x(p[0]),y(p[1]),r,0,Math.PI*2);c.fill();
+  };
+  const trail=(points,color)=>{
+    let ready=false;c.beginPath();c.strokeStyle=color;c.lineWidth=2.5;
+    points.forEach(p=>{if(!p||p[0]==null||p[1]==null){ready=false;return;}c[ready?"lineTo":"moveTo"](x(p[0]),y(p[1]));ready=true;});
+    c.stroke();
+  };
+  const upto=info.finish==null?t:Math.min(t,info.finish);
+  if($("showHull").checked && info.hulls){
+    info.hulls[t].forEach((boundary,i)=>{
+      if(boundary.length<3)return;
+      c.beginPath();
+      boundary.forEach((p,j)=>c[j?"lineTo":"moveTo"](x(p[0]),y(p[1])));
+      c.closePath();c.fillStyle=i?"#ffc08915":"#7ec5ff19";c.fill();
+      c.strokeStyle=i?"#ffc08999":"#7ec5ff99";c.lineWidth=1.1;c.stroke();
+    });
+  }
+  const showPlayer=i=>$("showEstimated").checked || info.visible[t][i];
+  if(upto>=info.begin) {
+    trail(info.ball.slice(info.begin,upto+1),"#ffde75");
+    if(info.runner!=null) trail(info.players.slice(info.begin,upto+1).map(row=>row[info.runner]),"#a2edff");
+  }
+  if(info.formation && $("showShape").checked){
+    ["attacking","defending"].forEach((side,i)=>{
+      for(const line of info.formation[side].lines){
+        const members=line.members.filter(showPlayer).map(id=>info.players[t][id]).filter(p=>p[0]!=null&&p[1]!=null).sort((a,b)=>a[1]-b[1]);
+        if(!members.length)continue;
+        const ink=i?"#ffc09f":"#a1d7ff";
+        if(members.length===1){
+          dot(members[0],10,ink);
+        }else{
+          c.setLineDash([5,5]);
+          trail(members,ink);
+          c.setLineDash([]);
+        }
+        const edge=members[members.length-1];
+        c.font="14px system-ui";c.fillStyle=i?"#ffc09f":"#a1d7ff";
+        c.fillText(roleNames[line.role]||line.role,Math.min(940,x(edge[0])+6),Math.max(17,y(edge[1])-8));
+      }
+    });
+  }
+  for(const line of info.crossings){
+    if(Math.abs(t-line.slot)>5) continue;
+    if(line.line_xy && $("showShape").checked && $("showEstimated").checked)trail(line.line_xy,"#ffe473");
+    dot([line.x,line.y],5,"#fff");
+  }
+  info.players[t].forEach((p,i)=>{
+    if(!showPlayer(i)||p[0]==null||p[1]==null)return;
+    const color=i===info.runner?"#a2edff":colors[Number(i>=info.own_count)];
+    c.save();
+    if(!info.visible[t][i]) c.globalAlpha=0.48;
+    dot(p,10,color);
+    if(i===info.run?.carrier_index){
+      c.strokeStyle="#fff";c.lineWidth=2;c.beginPath();c.arc(x(p[0]),y(p[1]),12,0,2*Math.PI);c.stroke();
+    }
+    c.font="bold 11px system-ui";
+    c.textAlign="center";c.textBaseline="middle";
+    c.fillStyle=i===info.runner?"#092c3c":"#fff";
+    c.fillText(info.jerseys[i] ?? "",x(p[0]),y(p[1])+0.5);
+    c.restore();
+  });
+  dot(info.ball[t],6,"#ffde75");
+  const elapsed = info.relative_ms[t];
+  $("frame").textContent=info.action+" · "+info.id+" · "+(elapsed==null?"追踪缺失":v(elapsed/1000)+" s · 球高 "+v(info.ball[t][2])+" m");
+}
+function stop(){ if(timer!==null){clearInterval(timer);timer=null;} $("play").textContent="播放"; }
+if(d.clips.length){
+  d.clips.forEach((row,i)=>option($("clip"),i,d.labels[row.label]+" · "+Math.floor(row.minute)+"′ · "+row.id));
+  const select=()=>{
+    stop();const row=d.clips[$("clip").value];$("time").value=Math.max(0,row.begin-12);
+    $("shapeControls").hidden=false;
+    $("shapeEvidence").textContent=shapeText(row);
+    drawPitch();renderReview();
+  };
+  for(const id of ["showShape","showHull","showEstimated"])$(id).addEventListener("change",drawPitch);
+  const jump=t=>{stop();$("time").value=t;drawPitch();};
+  $("jumpStart").addEventListener("click",()=>jump(currentCase().begin));
+  $("jumpEvidence").addEventListener("click",()=>{
+    const row=currentCase();
+    jump(row.run ? row.run.overtake_slot ?? row.finish : row.crossings[0]?.slot ?? row.begin);
+  });
+  $("clip").addEventListener("change",select);$("time").addEventListener("input",drawPitch);
+  $("play").addEventListener("click",()=>{
+    if(timer!==null){stop();return;}
+    if(Number($("time").value)>=143)$("time").value=0;
+    $("play").textContent="暂停";const start=performance.now();const initial=Number($("time").value);
+    timer=setInterval(()=>{const f=Math.min(143,initial+Math.floor((performance.now()-start)*0.02997));$("time").value=f;drawPitch();if(f===143)stop();},16);
+  });select();
+}else{$("viewer").hidden=true;$("empty").hidden=false;}
+</script>
